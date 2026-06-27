@@ -1,0 +1,6 @@
+{
+  "name": "3D立体交互星空",
+  "description": "基于 Three.js 和真实星空坐标数据的 3D 立体天文交互与星座导航漫游场景",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

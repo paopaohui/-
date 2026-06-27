@@ -1,5 +1,9 @@
 import React, { useEffect, useRef, useState, useMemo } from "react";
 import * as THREE from "three";
+import { EffectComposer } from "three/addons/postprocessing/EffectComposer.js";
+import { RenderPass } from "three/addons/postprocessing/RenderPass.js";
+import { UnrealBloomPass } from "three/addons/postprocessing/UnrealBloomPass.js";
+import { OutputPass } from "three/addons/postprocessing/OutputPass.js";
 import { 
   Compass, 
   Sparkles, 
@@ -32,50 +36,31 @@ function celToCartesian(raHours: number, raMinutes: number, decDegrees: number, 
   return new THREE.Vector3(x, y, z);
 }
 
-// Generate procedurally styled star glow texture
+// Generate procedurally styled star glow texture with a rich, soft, multi-layered halo
 function createStarTexture() {
   const canvas = document.createElement("canvas");
-  canvas.width = 64;
-  canvas.height = 64;
+  canvas.width = 128;
+  canvas.height = 128;
   const ctx = canvas.getContext("2d")!;
   
-  const gradient = ctx.createRadialGradient(32, 32, 0, 32, 32, 32);
+  const gradient = ctx.createRadialGradient(64, 64, 0, 64, 64, 64);
+  // Brilliant hyper-white core
   gradient.addColorStop(0, "rgba(255, 255, 255, 1)");
-  gradient.addColorStop(0.12, "rgba(240, 248, 255, 0.95)");
-  gradient.addColorStop(0.25, "rgba(165, 215, 255, 0.55)");
-  gradient.addColorStop(0.5, "rgba(56, 189, 248, 0.15)");
+  // Inner hot-spot
+  gradient.addColorStop(0.06, "rgba(255, 255, 255, 0.98)");
+  // Mid-corona with subtle spectral cool-blue shifts
+  gradient.addColorStop(0.18, "rgba(235, 245, 255, 0.85)");
+  // Broad outer soft glow
+  gradient.addColorStop(0.4, "rgba(165, 215, 255, 0.42)");
+  // Volumetric dissipation zone
+  gradient.addColorStop(0.7, "rgba(56, 189, 248, 0.12)");
+  // Soft feathering boundaries
   gradient.addColorStop(1, "rgba(0, 0, 0, 0)");
   
   ctx.fillStyle = gradient;
-  ctx.fillRect(0, 0, 64, 64);
+  ctx.fillRect(0, 0, 128, 128);
   
   return new THREE.CanvasTexture(canvas);
-}
-
-// Comet interface and math
-interface Comet {
-  p0: THREE.Vector3;
-  p1: THREE.Vector3;
-  p2: THREE.Vector3;
-  progress: number;
-  speed: number;
-  color: THREE.Color;
-  headSprite: THREE.Sprite;
-  tailSprites: THREE.Sprite[];
-  tailCount: number;
-  history: THREE.Vector3[];
-}
-
-function getBezierPoint(p0: THREE.Vector3, p1: THREE.Vector3, p2: THREE.Vector3, t: number): THREE.Vector3 {
-  const temp = new THREE.Vector3();
-  const k0 = (1 - t) * (1 - t);
-  const k1 = 2 * (1 - t) * t;
-  const k2 = t * t;
-  
-  temp.addScaledVector(p0, k0);
-  temp.addScaledVector(p1, k1);
-  temp.addScaledVector(p2, k2);
-  return temp;
 }
 
 // Procedural star surface noise texture
@@ -190,6 +175,16 @@ function easeInOutCubic(t: number): number {
   return t < 0.5 ? 4 * t * t * t : 1 - Math.pow(-2 * t + 2, 3) / 2;
 }
 
+interface Meteor {
+  startPos: THREE.Vector3;
+  endPos: THREE.Vector3;
+  progress: number;
+  speed: number;
+  color: THREE.Color;
+  length: number;
+  line: THREE.Line;
+}
+
 export default function App() {
   const containerRef = useRef<HTMLDivElement>(null);
   const canvasRef = useRef<HTMLCanvasElement>(null);
@@ -251,13 +246,16 @@ export default function App() {
   const sceneRef = useRef<THREE.Scene | null>(null);
   const cameraRef = useRef<THREE.PerspectiveCamera | null>(null);
   const rendererRef = useRef<THREE.WebGLRenderer | null>(null);
+  const composerRef = useRef<EffectComposer | null>(null);
   const linesObjectRef = useRef<THREE.LineSegments | null>(null);
   const ambientStarsRef = useRef<THREE.Points | null>(null);
   const celestialSphereRef = useRef<THREE.Group | null>(null);
   const starMeshesRef = useRef<Record<string, THREE.Mesh>>({});
   const starSpritesRef = useRef<Record<string, THREE.Sprite>>({});
-  const cometsRef = useRef<Comet[]>([]);
+  const nebulaGroupRef = useRef<THREE.Group | null>(null);
   const lockRotationUntilRef = useRef<number>(0);
+  const meteorsRef = useRef<Meteor[]>([]);
+  const spawnMeteorRef = useRef<(() => void) | null>(null);
 
   // Memoized procedural star surface texture
   const surfaceTex = useMemo(() => createStarSurfaceTexture(), []);
@@ -306,6 +304,23 @@ export default function App() {
     renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
     renderer.setSize(width, height);
     rendererRef.current = renderer;
+
+    // Initialize Post-processing chain with high-quality bloom
+    const composer = new EffectComposer(renderer);
+    const renderPass = new RenderPass(scene, camera);
+    composer.addPass(renderPass);
+
+    const bloomPass = new UnrealBloomPass(
+      new THREE.Vector2(width, height),
+      1.5,  // Strength: elegant cinematic glow
+      0.45, // Radius: soft dispersion width
+      0.15  // Threshold: keeps background deep space crisp black
+    );
+    composer.addPass(bloomPass);
+
+    const outputPass = new OutputPass();
+    composer.addPass(outputPass);
+    composerRef.current = composer;
 
     // Create the master celestial sphere group that will rotate slowly
     const celestialSphere = new THREE.Group();
@@ -445,95 +460,56 @@ export default function App() {
     celestialSphere.add(linesObject);
     linesObjectRef.current = linesObject;
 
-    // 5. Comet Setup (8 Spectacular Comets as background/active elements)
-    const comets: Comet[] = [];
-    const cometColors = [
-      new THREE.Color(0xa5f3fc), // Cyan-blue
-      new THREE.Color(0xfef08a), // Golden
-      new THREE.Color(0xbbf7d0), // Mint green
-      new THREE.Color(0xffedd5), // Soft peach-warm white
-      new THREE.Color(0xfecdd3), // Rose-pink
-      new THREE.Color(0xc084fc), // Purple-violet
-      new THREE.Color(0x93c5fd), // Celestial blue
-      new THREE.Color(0x38bdf8)  // Bright cyan
+    // ================= 5. COSMIC DEEP-SPACE REAL NEBULA SYSTEM =================
+    // Load high-quality real NASA/Hubble nebula textures from Wikimedia (CORS-friendly)
+    const nebulaGroup = new THREE.Group();
+    nebulaGroup.name = "nebulaGroup";
+    
+    const texLoader = new THREE.TextureLoader();
+    texLoader.setCrossOrigin("anonymous");
+    const realNebulaUrls = [
+      "https://upload.wikimedia.org/wikipedia/commons/thumb/f/f1/Helix_Nebula_by_Hubble.jpg/1024px-Helix_Nebula_by_Hubble.jpg", // Helix Nebula
+      "https://upload.wikimedia.org/wikipedia/commons/thumb/0/0e/NGC_6302_Hubble_2009.jpg/1024px-NGC_6302_Hubble_2009.jpg", // Butterfly Nebula
+      "https://upload.wikimedia.org/wikipedia/commons/thumb/f/f3/Orion_Nebula_-_Hubble_2006_mosaic_18000.jpg/1024px-Orion_Nebula_-_Hubble_2006_mosaic_18000.jpg", // Orion Nebula
+      "https://upload.wikimedia.org/wikipedia/commons/thumb/0/00/Crab_Nebula.jpg/1024px-Crab_Nebula.jpg" // Crab Nebula
     ];
+    const realNebulaTextures = realNebulaUrls.map(url => texLoader.load(url));
     
-    const cometGroup = new THREE.Group();
-    cometGroup.name = "cometGroup";
-    
-    const tailCount = 24;
-    
-    for (let i = 0; i < 8; i++) {
-      // Pick start (p0) and end (p2) points on the celestial sphere of radius ~450
-      const theta1 = Math.random() * Math.PI * 2;
-      const phi1 = Math.acos(Math.random() * 2 - 1);
-      const r1 = 450;
-      const p0 = new THREE.Vector3(
-        r1 * Math.sin(phi1) * Math.cos(theta1),
-        r1 * Math.sin(phi1) * Math.sin(theta1),
-        r1 * Math.cos(phi1)
-      );
+    // Distribute 14 high-quality real NASA/Hubble photography nebula sprites across the background sky
+    for (let j = 0; j < 14; j++) {
+      const mapTexture = realNebulaTextures[j % realNebulaTextures.length];
       
-      const theta2 = theta1 + Math.PI + (Math.random() - 0.5) * 1.5; // Roughly opposite
-      const phi2 = Math.PI - phi1 + (Math.random() - 0.5) * 0.5;
-      const r2 = 450;
-      const p2 = new THREE.Vector3(
-        r2 * Math.sin(phi2) * Math.cos(theta2),
-        r2 * Math.sin(phi2) * Math.sin(theta2),
-        r2 * Math.cos(phi2)
-      );
-      
-      // Control point closer to the center to make it curve near the observer
-      const p1 = new THREE.Vector3(
-        (Math.random() - 0.5) * 220,
-        (Math.random() - 0.5) * 220,
-        (Math.random() - 0.5) * 220
-      );
-      
-      // Head sprite (larger and more glowing)
-      const headMat = new THREE.SpriteMaterial({
-        map: starTex,
-        color: cometColors[i],
+      const nebulaMat = new THREE.SpriteMaterial({
+        map: mapTexture,
+        color: new THREE.Color(0xffffff),
         transparent: true,
         blending: THREE.AdditiveBlending,
-        opacity: 0.95,
+        opacity: 0.12 + Math.random() * 0.16, // Soft gas clusters that look incredibly detailed
         depthWrite: false
       });
-      const headSprite = new THREE.Sprite(headMat);
-      headSprite.scale.set(10, 10, 1);
-      cometGroup.add(headSprite);
       
-      // Tail sprites (dynamic trail segments)
-      const tailSprites: THREE.Sprite[] = [];
-      for (let j = 0; j < tailCount; j++) {
-        const tailMat = new THREE.SpriteMaterial({
-          map: starTex,
-          color: cometColors[i],
-          transparent: true,
-          blending: THREE.AdditiveBlending,
-          opacity: 0.55,
-          depthWrite: false
-        });
-        const tailSprite = new THREE.Sprite(tailMat);
-        tailSprite.scale.set(1, 1, 1);
-        cometGroup.add(tailSprite);
-        tailSprites.push(tailSprite);
-      }
+      const nebSprite = new THREE.Sprite(nebulaMat);
       
-      comets.push({
-        p0, p1, p2,
-        progress: Math.random(), // Stagger start progress
-        speed: 0.025 + Math.random() * 0.045, // Much more active speed (faster and more dynamic)
-        color: cometColors[i],
-        headSprite,
-        tailSprites,
-        tailCount,
-        history: []
-      });
+      // Distribute in a spherical region surrounding the stars/constellation coordinate radius (deep space background)
+      const theta = Math.random() * Math.PI * 2;
+      const phi = Math.acos(Math.random() * 2 - 1);
+      const r = 240 + Math.random() * 210; // Placed further away, between 240-450 radius
+      
+      nebSprite.position.set(
+        r * Math.sin(phi) * Math.cos(theta),
+        r * Math.sin(phi) * Math.sin(theta),
+        r * Math.cos(phi)
+      );
+      
+      // Giant fluffy volumetric look
+      const size = 220 + Math.random() * 180;
+      nebSprite.scale.set(size, size, 1);
+      
+      nebulaGroup.add(nebSprite);
     }
     
-    celestialSphere.add(cometGroup);
-    cometsRef.current = comets;
+    celestialSphere.add(nebulaGroup);
+    nebulaGroupRef.current = nebulaGroup;
 
     // 6. Ambient deep sky dust or grid
     const gridHelper = new THREE.GridHelper(1000, 50, 0x1e293b, 0x0f172a);
@@ -545,6 +521,64 @@ export default function App() {
     // Initial positioning
     setIsLoading(false);
 
+    // Dynamic Meteor (Shooting Star) Spawning
+    const spawnMeteor = () => {
+      if (!celestialSphereRef.current) return;
+      // Meteors spawn on a background sphere of radius ~450
+      const theta = Math.random() * Math.PI * 2;
+      const phi = Math.acos(Math.random() * 2 - 1);
+      const r = 450;
+      const startPos = new THREE.Vector3(
+        r * Math.sin(phi) * Math.cos(theta),
+        r * Math.sin(phi) * Math.sin(theta),
+        r * Math.cos(phi)
+      );
+
+      // Travel direction: slight tangent angle across the sphere
+      const dTheta = (Math.random() - 0.5) * 0.45;
+      const dPhi = (Math.random() - 0.5) * 0.45;
+      const endPos = new THREE.Vector3(
+        r * Math.sin(phi + dPhi) * Math.cos(theta + dTheta),
+        r * Math.sin(phi + dPhi) * Math.sin(theta + dTheta),
+        r * Math.cos(phi + dPhi)
+      );
+
+      const lineGeo = new THREE.BufferGeometry();
+      const positions = new Float32Array(6);
+      positions[0] = startPos.x; positions[1] = startPos.y; positions[2] = startPos.z;
+      positions[3] = startPos.x; positions[4] = startPos.y; positions[5] = startPos.z;
+      lineGeo.setAttribute("position", new THREE.BufferAttribute(positions, 3));
+
+      const colors = [
+        new THREE.Color(0xffffff), // pure white
+        new THREE.Color(0xa5f3fc), // bright cyan
+        new THREE.Color(0x38bdf8), // electric sky blue
+      ];
+      const color = colors[Math.floor(Math.random() * colors.length)];
+
+      const lineMat = new THREE.LineBasicMaterial({
+        color: color,
+        transparent: true,
+        opacity: 0.95,
+        blending: THREE.AdditiveBlending,
+        linewidth: 2,
+      });
+
+      const line = new THREE.Line(lineGeo, lineMat);
+      celestialSphere.add(line);
+
+      meteorsRef.current.push({
+        startPos,
+        endPos,
+        progress: 0,
+        speed: 1.8 + Math.random() * 2.2, // fast flash
+        color,
+        length: 22 + Math.random() * 28,
+        line,
+      });
+    };
+    spawnMeteorRef.current = spawnMeteor;
+
     // Window resize handler
     const handleResize = () => {
       if (!rendererRef.current || !cameraRef.current) return;
@@ -553,13 +587,33 @@ export default function App() {
       cameraRef.current.aspect = w / h;
       cameraRef.current.updateProjectionMatrix();
       rendererRef.current.setSize(w, h);
+      if (composerRef.current) {
+        composerRef.current.setSize(w, h);
+      }
     };
     window.addEventListener("resize", handleResize);
 
     return () => {
       window.removeEventListener("resize", handleResize);
+      spawnMeteorRef.current = null;
+      // Clean up any remaining meteors
+      if (meteorsRef.current) {
+        meteorsRef.current.forEach(m => {
+          if (celestialSphereRef.current) {
+            celestialSphereRef.current.remove(m.line);
+          }
+          m.line.geometry.dispose();
+          (m.line.material as THREE.LineBasicMaterial).dispose();
+        });
+        meteorsRef.current = [];
+      }
+      if (composerRef.current) {
+        composerRef.current.dispose();
+        composerRef.current = null;
+      }
       renderer.dispose();
       starTex.dispose();
+      realNebulaTextures.forEach(tex => tex.dispose());
       sphereGeo.dispose();
     };
   }, [starPositions]);
@@ -660,6 +714,22 @@ export default function App() {
       // 0. Slow automatic continuous rotation of the starry sky (tranquil, drift-like pace)
       if (celestialSphereRef.current && !selectedConstellation && Date.now() > lockRotationUntilRef.current) {
         celestialSphereRef.current.rotation.y += 0.00004 * deltaTime;
+      }
+
+      // Animate the dynamic deep space Nebula core with slow independent rotation and organic breathing/boiling
+      if (nebulaGroupRef.current) {
+        nebulaGroupRef.current.rotation.y += 0.000018 * deltaTime;
+        nebulaGroupRef.current.rotation.x += 0.000009 * deltaTime;
+        
+        // Gentle organic deep-space breathing and pulsing of nebula layers
+        nebulaGroupRef.current.children.forEach((child, index) => {
+          if (child instanceof THREE.Sprite) {
+            const freq = 0.35 + (index % 5) * 0.15;
+            const amp = 0.04 + (index % 4) * 0.015;
+            const baseOpacity = 0.12 + (index % 8) * 0.02;
+            child.material.opacity = baseOpacity + Math.sin(now * 0.00035 * freq) * amp;
+          }
+        });
       }
 
       // Rotate surface textures to simulate boiling solar convection
@@ -791,8 +861,12 @@ export default function App() {
       const lookTarget = camera.position.clone().add(lookDirection);
       camera.lookAt(lookTarget);
 
-      // 3. Render 3D Scene
-      renderer.render(scene, camera);
+      // 3. Render 3D Scene with Post-processing Bloom for soft, cinematic star glows
+      if (composerRef.current) {
+        composerRef.current.render();
+      } else {
+        renderer.render(scene, camera);
+      }
 
       // 4. Update real-time celestial telemetry values
       const dec = Math.asin(lookDirection.y);
@@ -822,10 +896,86 @@ export default function App() {
         yawDeg: `${raDeg.toFixed(1)}°`
       });
 
-      // Update background ambient stars to twinkle gently over time
+      // Update background ambient stars with independent, coordinate-based phase offsets for rich twinkling
       if (ambientStarsRef.current) {
-        const mat = ambientStarsRef.current.material as THREE.PointsMaterial;
-        mat.opacity = 0.45 + Math.sin(now * 0.001) * 0.15;
+        const geo = ambientStarsRef.current.geometry;
+        const posAttr = geo.getAttribute("position") as THREE.BufferAttribute;
+        const colorAttr = geo.getAttribute("color") as THREE.BufferAttribute;
+        if (posAttr && colorAttr) {
+          const positions = posAttr.array as Float32Array;
+          const colors = colorAttr.array as Float32Array;
+          const count = posAttr.count;
+          const timeSec = now * 0.001;
+          for (let i = 0; i < count; i++) {
+            const i3 = i * 3;
+            const x = positions[i3];
+            const y = positions[i3 + 1];
+            const z = positions[i3 + 2];
+            
+            // Calculate a unique phase for each star based on its coordinate (sine of combined dimensions)
+            const phase = (Math.sin(x * 0.05 + y * 0.12 + z * 0.08) * 12345.67) % (Math.PI * 2);
+            
+            // Twinkle factor between 0.35 and 1.0 with randomized frequency components per star
+            const twinkle = 0.675 + Math.sin(timeSec * 3.5 + phase) * 0.325;
+            
+            // Calculate deterministic base color per star index
+            const colorRand = Math.abs(Math.sin(i * 12.9898) * 43758.5453) % 1;
+            let baseR = 0.95, baseG = 0.95, baseB = 0.95;
+            if (colorRand < 0.2) {
+              baseR = 0.65; baseG = 0.8; baseB = 1.0;
+            } else if (colorRand < 0.4) {
+              baseR = 1.0; baseG = 0.9; baseB = 0.75;
+            }
+            
+            colors[i3] = baseR * twinkle;
+            colors[i3 + 1] = baseG * twinkle;
+            colors[i3 + 2] = baseB * twinkle;
+          }
+          colorAttr.needsUpdate = true;
+        }
+      }
+
+      // Update active shooting stars (meteors)
+      if (meteorsRef.current.length < 3 && Math.random() < 0.008) {
+        spawnMeteorRef.current?.();
+      }
+
+      if (celestialSphereRef.current) {
+        const celestialSphere = celestialSphereRef.current;
+        meteorsRef.current = meteorsRef.current.filter((meteor) => {
+          meteor.progress += meteor.speed * deltaTime;
+          if (meteor.progress >= 1.0) {
+            celestialSphere.remove(meteor.line);
+            meteor.line.geometry.dispose();
+            (meteor.line.material as THREE.LineBasicMaterial).dispose();
+            return false;
+          }
+
+          // Calculate positions of the trail
+          const headT = meteor.progress;
+          const tailT = Math.max(0, headT - meteor.length / meteor.startPos.distanceTo(meteor.endPos));
+
+          const currentHead = new THREE.Vector3().lerpVectors(meteor.startPos, meteor.endPos, headT);
+          const currentTail = new THREE.Vector3().lerpVectors(meteor.startPos, meteor.endPos, tailT);
+
+          const posAttr = meteor.line.geometry.getAttribute("position") as THREE.BufferAttribute;
+          if (posAttr) {
+            const arr = posAttr.array as Float32Array;
+            arr[0] = currentTail.x; arr[1] = currentTail.y; arr[2] = currentTail.z;
+            arr[3] = currentHead.x; arr[4] = currentHead.y; arr[5] = currentHead.z;
+            posAttr.needsUpdate = true;
+          }
+
+          // Fade out meteor towards the end of its life
+          const mat = meteor.line.material as THREE.LineBasicMaterial;
+          if (meteor.progress > 0.7) {
+            mat.opacity = 0.95 * (1.0 - (meteor.progress - 0.7) / 0.3);
+          } else {
+            mat.opacity = 0.95;
+          }
+
+          return true;
+        });
       }
 
       // 5. Project 3D star coordinates and constellation centers to 2D screen positions for DOM overlay
@@ -876,14 +1026,16 @@ export default function App() {
         // Dynamic individual starlight display effects (varying dynamically based on distance, size, and twinkling)
         const sprite = starSpritesRef.current[star.id];
         if (sprite) {
-          const baseSize = Math.max(2.2, 9.0 - star.magnitude * 1.6);
+          // 1. Size Variation based on magnitude and physical radius
+          const rScale = spectral.radiusScale || 1.0;
+          const baseSize = Math.max(3.2, 11.5 - star.magnitude * 1.9) * rScale;
           
-          // Distance scale factor: closer stars look larger, farther stars look dimmer
-          // Dynamic scale ranges from 0.4x to 2.2x based on proximity (ref: 165 units)
-          const scaleFactor = Math.min(2.5, Math.max(0.3, 160.0 / distToCamera));
-          const targetSize = baseSize * scaleFactor;
+          // 2. Proximity/Distance attenuation: closer stars get larger, farther stars get smaller but keep a brilliant core
+          const distanceRatio = 160.0 / distToCamera;
+          const scaleFactor = Math.pow(distanceRatio, 0.82);
+          const targetSize = baseSize * Math.min(3.8, Math.max(0.22, scaleFactor));
           
-          // Compute a distinct individual twinkling effect based on its unique star ID hash
+          // 3. Compute distinct twinkling phase for organic atmospheric flickering
           const charSum = star.id.split('').reduce((acc, char) => acc + char.charCodeAt(0), 0);
           const twinkleFreq = 1.0 + (charSum % 5) * 0.6;
           const twinkleAmp = 0.15 + (charSum % 4) * 0.05;
@@ -891,8 +1043,24 @@ export default function App() {
           
           sprite.scale.set(targetSize, targetSize, 1);
           
-          const magnitudeOpacity = Math.max(0.3, 1.0 - star.magnitude * 0.08);
-          sprite.material.opacity = Math.max(0.18, Math.min(1.0, magnitudeOpacity * scaleFactor * twinkle));
+          // 4. Brightness (Opacity) adaptation: base opacity dependent on magnitude, scaling up with distance ratio
+          const baseOpacity = Math.max(0.28, 1.15 - star.magnitude * 0.1);
+          const distanceOpacityFactor = Math.min(1.4, Math.max(0.45, distanceRatio));
+          let glowOpacity = baseOpacity * distanceOpacityFactor * twinkle;
+          
+          // Smooth transition as we get extremely close: slightly soften the glow to see the 3D rotating star body inside
+          if (distToCamera < 220) {
+            const approachFactor = Math.max(0.45, (distToCamera - 40) / 180);
+            glowOpacity *= approachFactor;
+          }
+          
+          sprite.material.opacity = Math.max(0.12, Math.min(0.96, glowOpacity));
+
+          // 5. Dynamic thermodynamic color pulsing synchronized with the twinkling phase
+          const pulseColor = spectral.color.clone();
+          const pulseRatio = 0.92 + (twinkle - 1.0) * 0.16;
+          pulseColor.multiplyScalar(Math.min(1.25, Math.max(0.75, pulseRatio)));
+          sprite.material.color.copy(pulseColor);
         }
 
         // Dynamic label sizing and transparency (LOD) based on camera distance
@@ -981,44 +1149,6 @@ export default function App() {
           }
         }
       });
-
-      // 6. Update background comets
-      if (cometsRef.current) {
-        cometsRef.current.forEach((comet) => {
-          comet.progress += comet.speed * deltaTime;
-          if (comet.progress > 1.0) {
-            comet.progress = 0;
-            comet.history = []; // Reset trails
-          }
-          
-          const headPos = getBezierPoint(comet.p0, comet.p1, comet.p2, comet.progress);
-          comet.headSprite.position.copy(headPos);
-          
-          // Capture current head position in history
-          comet.history.unshift(headPos.clone());
-          if (comet.history.length > comet.tailCount) {
-            comet.history.pop();
-          }
-          
-          // Position trail sprites along history
-          for (let j = 0; j < comet.tailCount; j++) {
-            const tailSprite = comet.tailSprites[j];
-            if (j < comet.history.length) {
-              tailSprite.position.copy(comet.history[j]);
-              tailSprite.visible = true;
-              
-              // Smooth gradient fade and expand
-              const alpha = Math.max(0, 1.0 - j / comet.tailCount);
-              tailSprite.material.opacity = 0.4 * alpha * alpha; // Quad falloff
-              
-              const scale = 2.0 + j * 0.45;
-              tailSprite.scale.set(scale, scale, 1);
-            } else {
-              tailSprite.visible = false;
-            }
-          }
-        });
-      }
     };
 
     frameId = requestAnimationFrame(updateLoop);
@@ -1398,13 +1528,22 @@ export default function App() {
 
 
       {/* ================= RIGHT CONTROL PANEL ("星空奇境导航") ================= */}
-      <div className="absolute top-5 right-5 bottom-5 pointer-events-auto w-96 flex flex-col gap-4">
+      <div 
+        className="absolute top-5 right-5 bottom-5 pointer-events-auto w-96 flex flex-col gap-4"
+        style={{ height: "550px", width: "300px" }}
+      >
         
         {/* Main Navigator Panel */}
-        <div className="bg-slate-950/80 border border-slate-800/70 backdrop-blur-md rounded-xl flex flex-col h-full shadow-[0_15px_35px_rgba(0,0,0,0.6)] overflow-hidden">
+        <div 
+          className="bg-slate-950/80 border border-slate-800/70 backdrop-blur-md rounded-xl flex flex-col h-full shadow-[0_15px_35px_rgba(0,0,0,0.6)] overflow-hidden"
+          style={{ width: "301px", height: "550px" }}
+        >
           
           {/* Header */}
-          <div className="p-4 border-b border-slate-800/80">
+          <div 
+            className="p-4 border-b border-slate-800/80"
+            style={{ paddingLeft: "17px" }}
+          >
             <div className="flex items-center gap-2 mb-1">
               <Compass className="w-5 h-5 text-teal-400" />
               <h2 className="font-display font-bold tracking-widest text-slate-100 text-base">星空奇境导航</h2>
@@ -1635,6 +1774,7 @@ export default function App() {
             exit={{ opacity: 0, y: 20, scale: 0.95 }}
             transition={{ type: "spring", stiffness: 120, damping: 18 }}
             className="absolute bottom-6 left-1/2 -translate-x-1/2 w-[350px] max-w-[calc(100vw-40px)] bg-slate-950/90 border border-teal-500/30 backdrop-blur-md rounded-xl p-4 shadow-[0_15px_35px_rgba(0,0,0,0.8),0_0_15px_rgba(20,184,166,0.15)] z-30 pointer-events-auto"
+            style={{ width: "328px", height: "191.837px" }}
           >
             {/* Header border glow accent */}
             <div className="absolute top-0 left-6 right-6 h-[1px] bg-gradient-to-r from-transparent via-teal-400 to-transparent" />
